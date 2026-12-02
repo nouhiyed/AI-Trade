@@ -130,13 +130,14 @@ jobs:
           summaries, trades, missing = [], [], []
           for artifact in sorted(p for p in root.iterdir() if p.is_dir()) if root.exists() else []:
               found = list(artifact.rglob("summary.json"))
-              if not found:
-                  missing.append(artifact.name)
-                  continue
+              pair_found = False
               for path in found:
                   data = json.loads(path.read_text(encoding="utf-8"))
                   if "symbol" in data and "market" in data and path.parent.parent.name in ("spot", "futures"):
                       summaries.append(data)
+                      pair_found = True
+              if not pair_found:
+                  missing.append(artifact.name)
               for path in artifact.rglob("trades.csv"):
                   if path.parent.parent.name not in ("spot", "futures"):
                       continue
