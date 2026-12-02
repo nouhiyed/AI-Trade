@@ -9,6 +9,9 @@ from math import isfinite
 class _V3Base:
     STOP_ATR = 0.90
     MIN_NET_RR = 1.5
+    MAX_TARGET_R = 3.5
+    MIN_TREND_ADX = 18.0
+    MIN_BREAKOUT_ADX = 22.0
     MIN_NET_REWARD_RATE = 0.00035
     FEE_RATE = {"spot": 0.0010, "futures": 0.0005}
     ADVERSE_RATE = 0.0005
@@ -29,11 +32,15 @@ class _V3Base:
 
     @classmethod
     def volume_ratio(cls, frame, lookback=30):
-        if frame is None or len(frame) < lookback + 1 or "volume" not in frame.columns:
+        if frame is None or len(frame) < lookback + 1:
+            return 1.0
+        columns = {str(col).strip().lower(): col for col in frame.columns}
+        volume_col = columns.get("volume")
+        if volume_col is None:
             return 1.0
         try:
-            avg = float(frame["volume"].iloc[-lookback-1:-1].astype(float).mean())
-            return float(frame["volume"].iloc[-1]) / avg if avg > 0 else 1.0
+            avg = float(frame[volume_col].iloc[-lookback-1:-1].astype(float).mean())
+            return float(frame[volume_col].iloc[-1]) / avg if avg > 0 else 1.0
         except (TypeError, ValueError):
             return 1.0
 
@@ -60,6 +67,10 @@ class _V3Base:
         # Solve (target*R - round-trip)/(risk + round-trip) >= 1.5.
         required_target_r = cls.MIN_NET_RR + (1.0 + cls.MIN_NET_RR) * round_trip / risk_rate
         target_r = max(float(base_target_r), required_target_r)
+        if target_r > cls.MAX_TARGET_R:
+            return {"success": False,
+                    "reason": "V3 rejected: realistic target would exceed 3.5R after fees/slippage",
+                    "required_target_r": round(target_r, 3)}
         stop = entry - distance if direction == "LONG" else entry + distance
         target = entry + target_r * distance if direction == "LONG" else entry - target_r * distance
         if not isfinite(stop) or not isfinite(target) or stop <= 0 or target <= 0:
@@ -109,17 +120,19 @@ class FuturesScalpingStrategyV3(_V3Base):
         prior_high = float(one["high"].iloc[-11:-1].max())
         prior_low = float(one["low"].iloc[-11:-1].min())
         bull, bear = self.bias(five, fifteen, "LONG"), self.bias(five, fifteen, "SHORT")
+        trend_ok = adx5 >= self.MIN_TREND_ADX
+        breakout_ok = adx5 >= self.MIN_BREAKOUT_ADX
         setups = [
-            (bull and low <= ema20 + .18*atr and c > ema9 and c > o and 42 <= rsi <= 69
+            (trend_ok and bull and low <= ema20 + .18*atr and c > ema9 and c > o and 42 <= rsi <= 69
              and hist >= prev and loc >= .55 and body >= .08 and vr >= .72,
              "LONG", "MICRO_PULLBACK", "BULL_TREND", 1.35),
-            (bear and h >= ema20 - .18*atr and c < ema9 and c < o and 31 <= rsi <= 58
+            (trend_ok and bear and h >= ema20 - .18*atr and c < ema9 and c < o and 31 <= rsi <= 58
              and hist <= prev and loc <= .45 and body >= .08 and vr >= .72,
              "SHORT", "MICRO_PULLBACK", "BEAR_TREND", 1.35),
-            (bull and c > prior_high + .015*atr and c > o and 48 <= rsi <= 76
+            (breakout_ok and bull and c > prior_high + .015*atr and c > o and 48 <= rsi <= 76
              and loc >= .62 and body >= .12 and vr >= .85,
              "LONG", "MICRO_BREAKOUT", "BULL_TREND", 1.45),
-            (bear and c < prior_low - .015*atr and c < o and 24 <= rsi <= 52
+            (breakout_ok and bear and c < prior_low - .015*atr and c < o and 24 <= rsi <= 52
              and loc <= .38 and body >= .12 and vr >= .85,
              "SHORT", "MICRO_BREAKOUT", "BEAR_TREND", 1.45),
         ]
@@ -159,18 +172,21 @@ class SpotScalpingStrategyV3(_V3Base):
         loc, body, vr = self.location(one), abs(c-o)/atr, self.volume_ratio(one)
         prior_high = float(one["high"].iloc[-11:-1].max())
         c5, e21_5 = v(five, "close"), v(five, "EMA_21")
+        adx5 = v(five, "ADX")
         bullish = self.bias(five, fifteen, "LONG") or (
             c1 > e200 and c5 is not None and e21_5 is not None and c5 >= e21_5
         )
-        pull = (bullish and low <= ema20+.20*atr and c > ema9 and c > o and
+        trend_ok = adx5 is not None and adx5 >= self.MIN_TREND_ADX
+        breakout_ok = adx5 is not None and adx5 >= self.MIN_BREAKOUT_ADX
+        pull = (trend_ok and bullish and low <= ema20+.20*atr and c > ema9 and c > o and
                 40 <= rsi <= 70 and hist >= prev and loc >= .54 and body >= .07 and vr >= .68)
-        breakout = (bullish and c > prior_high+.01*atr and c > o and 48 <= rsi <= 76 and
+        breakout = (breakout_ok and bullish and c > prior_high+.01*atr and c > o and 48 <= rsi <= 76 and
                     loc >= .60 and body >= .11 and vr >= .82)
         if pull:
             return self.plan("spot", "LONG", five, "MICRO_PULLBACK", "BULL_TREND", 1.45, c)
         if breakout:
             return self.plan("spot", "LONG", five, "MICRO_BREAKOUT", "BULL_TREND", 1.55, c)
-        adx5, bb = v(five, "ADX"), v(one, "BB_lower")
+        bb = v(one, "BB_lower")
         if adx5 is not None and adx5 <= 19 and bb is not None and rsi <= 27 and c <= bb*1.004 and c > o and loc >= .60 and vr >= .65:
             return self.plan("spot", "LONG", five, "RANGE_BOUNCE", "RANGE", 1.35, c)
         return {"success": False, "reason": "No qualifying V3 Spot setup"}
