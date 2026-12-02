@@ -554,6 +554,8 @@ def main():
     )
     pd.DataFrame(all_trades).to_csv(output / "trades.csv", index=False)
     print(f"ALL V3 BACKTESTS FINISHED: {output / 'summary.json'}", flush=True)
+    if failures:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
