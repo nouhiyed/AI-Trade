@@ -146,31 +146,54 @@ def _times_ms(frame):
 
 
 def _funding_history(client, symbol, start_dt, end_dt):
-    """Fetch every historical USD-M funding event for the tested interval."""
+    """Load complete monthly USD-M funding archives from Binance Vision.
+
+    This deliberately avoids the live Futures REST API: GitHub-hosted runners
+    can receive empty/blocked responses from the fapi API hosts even while the
+    official historical archive remains reachable.
+    """
+    events = []
+    for month_start in _month_starts(start_dt, end_dt):
+        month = month_start.strftime("%Y-%m")
+        filename = f"{symbol}-fundingRate-{month}.zip"
+        url = (
+            "https://data.binance.vision/data/futures/um/monthly/fundingRate/"
+            f"{symbol}/{filename}"
+        )
+        response = requests.get(
+            url, timeout=60, headers={"User-Agent": "AI-Trader-V3-Backtest/1.0"}
+        )
+        if response.status_code == 404:
+            continue
+        response.raise_for_status()
+        with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+            csv_names = [name for name in archive.namelist() if name.lower().endswith(".csv")]
+            if not csv_names:
+                raise RuntimeError(f"Funding archive has no CSV: {symbol} {month}")
+            frame = pd.read_csv(io.BytesIO(archive.read(csv_names[0])), header=None)
+        if frame.empty or frame.shape[1] < 2:
+            continue
+        timestamps = pd.to_numeric(frame.iloc[:, 0], errors="coerce")
+        rates = pd.to_numeric(frame.iloc[:, -1], errors="coerce")
+        valid = timestamps.notna() & rates.notna()
+        for timestamp, rate in zip(timestamps[valid], rates[valid]):
+            timestamp = int(timestamp)
+            if timestamp > 10**17:
+                timestamp //= 1_000_000
+            elif timestamp > 10**14:
+                timestamp //= 1_000
+            events.append((timestamp, float(rate)))
+        print(f"Downloaded futures {symbol} fundingRate {month}", flush=True)
+
     start_ms = int(start_dt.timestamp() * 1000)
     end_ms = int(end_dt.timestamp() * 1000)
-    cursor = start_ms
-    events = []
-    while cursor < end_ms:
-        page = client._request("futures", "/fapi/v1/fundingRate", {
-            "symbol": symbol, "startTime": cursor, "endTime": end_ms, "limit": 1000,
-        })
-        if not isinstance(page, list) or not page:
-            break
-        events.extend(page)
-        last = int(page[-1].get("fundingTime", 0))
-        next_cursor = last + 1
-        if next_cursor <= cursor:
-            break
-        cursor = next_cursor
-        if len(page) < 1000:
-            break
-    return sorted(
-        (int(item["fundingTime"]), float(item["fundingRate"]))
-        for item in events
-        if start_ms <= int(item.get("fundingTime", 0)) <= end_ms
-    )
-
+    result = sorted(set(
+        (timestamp, rate) for timestamp, rate in events
+        if start_ms <= timestamp <= end_ms
+    ))
+    if not result:
+        raise RuntimeError(f"No Binance Vision funding history: futures {symbol}")
+    return result
 
 def _fill_entry(raw, direction, slip):
     return raw * (1.0 + slip if direction == "LONG" else 1.0 - slip)
@@ -470,6 +493,8 @@ def main():
     parser.add_argument("--years", type=int, choices=(1, 2, 3), default=2)
     parser.add_argument("--symbols", nargs="+", default=None,
                         help="Optional explicit symbol list; default scans every eligible pair")
+    parser.add_argument("--market", choices=("spot", "futures", "both"), default="both",
+                        help="Run one market per job to keep historical runs within runner limits")
     parser.add_argument("--output", default="backtest_results")
     parser.add_argument("--cache", default="data/backtest_cache")
     args = parser.parse_args()
@@ -478,12 +503,13 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     client = BinanceMarketData()
     all_summaries, all_trades, failures = [], [], []
+    markets = ("futures", "spot") if args.market == "both" else (args.market,)
     universes = {
         market: (args.symbols if args.symbols else client.fetch_symbols(market))
-        for market in ("futures", "spot")
+        for market in markets
     }
 
-    for market in ("futures", "spot"):
+    for market in markets:
         symbols = universes[market]
         print(f"\n========== {market.upper()}: {len(symbols)} eligible pairs ==========", flush=True)
         for number, symbol in enumerate(symbols, 1):
