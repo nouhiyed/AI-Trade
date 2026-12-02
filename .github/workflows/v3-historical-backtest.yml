@@ -1,16 +1,9 @@
 name: V3 Historical Backtest - 12 Coins
 
+# Historical backtests are intentionally manual-only. Strategy commits must not
+# launch multi-hour historical jobs automatically.
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - '.github/workflows/v3-historical-backtest.yml'
-      - 'scripts/backtest.py'
-      - 'core/scalping_v3.py'
-      - 'core/technical.py'
-      - 'agents/futures/agent.py'
-      - 'agents/spot/agent.py'
-      - 'requirements.txt'
 
 permissions:
   contents: read
