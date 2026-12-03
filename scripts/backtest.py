@@ -228,6 +228,11 @@ def _net_rr(entry, stop, target, market):
     return net_reward / net_risk if net_risk > 0 else 0.0
 
 
+def _position_exit_levels(position):
+    """Return the persisted SL/TP levels using the canonical position schema."""
+    return float(position["stop_loss"]), float(position["take_profit"])
+
+
 def _close_position(position, raw_price, reason, market, equity, exit_time):
     direction = position["direction"]
     fill = _fill_exit(raw_price, direction, SLIPPAGE_RATE[market])
@@ -346,8 +351,9 @@ def run_one(client, market, symbol, years, cache_dir):
 
         if position is not None:
             direction = position["direction"]
-            stop_hit, stop_price = _bar_hit(bar, direction, position["stop_loss"], True)
-            target_hit, target_price = _bar_hit(bar, direction, position["take_profit"], False)
+            stop_level, target_level = _position_exit_levels(position)
+            stop_hit, stop_price = _bar_hit(bar, direction, stop_level, True)
+            target_hit, target_price = _bar_hit(bar, direction, target_level, False)
             if stop_hit:
                 equity = _close_position(
                     position, stop_price, "STOP_LOSS", market, equity, bar_close.isoformat()
