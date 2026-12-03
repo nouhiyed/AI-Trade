@@ -346,8 +346,8 @@ def run_one(client, market, symbol, years, cache_dir):
 
         if position is not None:
             direction = position["direction"]
-            stop_hit, stop_price = _bar_hit(bar, direction, position["stop"], True)
-            target_hit, target_price = _bar_hit(bar, direction, position["target"], False)
+            stop_hit, stop_price = _bar_hit(bar, direction, position["stop_loss"], True)
+            target_hit, target_price = _bar_hit(bar, direction, position["take_profit"], False)
             if stop_hit:
                 equity = _close_position(
                     position, stop_price, "STOP_LOSS", market, equity, bar_close.isoformat()
