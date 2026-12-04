@@ -1,9 +1,11 @@
 name: V3 Historical Backtest - 12 Coins
 
-# Manual-only. Each market/symbol pair runs independently so a long pair cannot
-# consume the six-hour limit for the entire 24-pair study.
+# Run manually or whenever this dedicated fix branch is updated.
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - fix/historical-backtest-timeout
 
 permissions:
   contents: read
