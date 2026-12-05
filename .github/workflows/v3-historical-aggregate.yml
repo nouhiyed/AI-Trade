@@ -1,0 +1,113 @@
+name: V3 Historical Backtest - Aggregate Existing Run
+
+on:
+  push:
+    branches:
+      - fix/historical-backtest-timeout
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  aggregate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all 24 pair artifacts from completed historical run
+        uses: actions/download-artifact@v4
+        with:
+          pattern: v3-pair-*
+          path: pair_artifacts
+          merge-multiple: false
+          repository: ${{ github.repository }}
+          run-id: 47359855210
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build consolidated report using Python standard library
+        run: |
+          python - <<'PY'
+          import csv
+          import json
+          from pathlib import Path
+
+          symbols = ["BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "XRPUSDT", "ADAUSDT",
+                     "DOGEUSDT", "AVAXUSDT", "LINKUSDT", "DOTUSDT", "LTCUSDT", "BCHUSDT"]
+          expected = {(market, symbol) for market in ("spot", "futures") for symbol in symbols}
+          root = Path("pair_artifacts")
+          summaries = []
+          trades = []
+          missing_artifacts = []
+          seen = set()
+
+          for artifact in sorted(p for p in root.iterdir() if p.is_dir()):
+              pair_summaries = []
+              for path in artifact.rglob("summary.json"):
+                  rel = path.relative_to(artifact)
+                  if len(rel.parts) != 3 or rel.parts[0] not in ("spot", "futures"):
+                      continue
+                  data = json.loads(path.read_text(encoding="utf-8"))
+                  pair = (data.get("market"), data.get("symbol"))
+                  if pair not in expected:
+                      raise ValueError(f"Unexpected pair summary in {artifact.name}: {pair}")
+                  pair_summaries.append(data)
+                  summaries.append(data)
+                  seen.add(pair)
+              if not pair_summaries:
+                  missing_artifacts.append(artifact.name)
+
+              for path in artifact.rglob("trades.csv"):
+                  rel = path.relative_to(artifact)
+                  if len(rel.parts) == 3 and rel.parts[0] in ("spot", "futures"):
+                      trades.append(path)
+
+          missing_pairs = sorted([{"market": m, "symbol": s} for m, s in expected - seen],
+                                 key=lambda x: (x["market"], x["symbol"]))
+          out = Path("consolidated_results")
+          out.mkdir(exist_ok=True)
+          report = {
+              "source_run_id": 47359855210,
+              "engine": "production_agents_v3_only",
+              "strategy_version": "v3",
+              "years_requested": 2,
+              "expected_pairs": len(expected),
+              "completed_pairs": len(seen),
+              "missing_pairs": missing_pairs,
+              "missing_artifacts": missing_artifacts,
+              "results": sorted(summaries, key=lambda x: (x["market"], x["symbol"])),
+              "overall_status": "complete" if seen == expected and not missing_artifacts else "partial",
+          }
+          (out / "summary.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+          headers = []
+          rows = []
+          for path in trades:
+              with path.open(newline="", encoding="utf-8") as handle:
+                  reader = csv.DictReader(handle)
+                  for field in reader.fieldnames or []:
+                      if field not in headers:
+                          headers.append(field)
+                  rows.extend(reader)
+          with (out / "trades.csv").open("w", newline="", encoding="utf-8") as handle:
+              if headers:
+                  writer = csv.DictWriter(handle, fieldnames=headers, extrasaction="ignore")
+                  writer.writeheader()
+                  writer.writerows(rows)
+
+          print(json.dumps({
+              "expected_pairs": report["expected_pairs"],
+              "completed_pairs": report["completed_pairs"],
+              "missing_pairs": missing_pairs,
+              "trade_rows": len(rows),
+              "overall_status": report["overall_status"],
+          }, indent=2))
+          if report["overall_status"] != "complete":
+              raise SystemExit("Historical run is incomplete; see summary.json")
+          PY
+
+      - name: Upload consolidated historical report
+        uses: actions/upload-artifact@v4
+        with:
+          name: V3-Historical-Backtest-12-Coins-2Y
+          path: consolidated_results/
+          if-no-files-found: error
+          retention-days: 30

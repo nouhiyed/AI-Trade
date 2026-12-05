@@ -1,21 +1,75 @@
 name: V3 Historical Backtest - 12 Coins
 
-# Historical backtests are intentionally manual-only. Strategy commits must not
-# launch multi-hour historical jobs automatically.
+# Manual reruns only; the completed 24-pair run is aggregated separately.
 on:
   workflow_dispatch:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
-  group: v3-historical-backtest
-  cancel-in-progress: true
+  group: v3-historical-backtest-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   backtest:
+    name: ${{ matrix.market }} / ${{ matrix.symbol }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 12
+      matrix:
+        include:
+          - market: futures
+            symbol: BTCUSDT
+          - market: futures
+            symbol: ETHUSDT
+          - market: futures
+            symbol: BNBUSDT
+          - market: futures
+            symbol: SOLUSDT
+          - market: futures
+            symbol: XRPUSDT
+          - market: futures
+            symbol: ADAUSDT
+          - market: futures
+            symbol: DOGEUSDT
+          - market: futures
+            symbol: AVAXUSDT
+          - market: futures
+            symbol: LINKUSDT
+          - market: futures
+            symbol: DOTUSDT
+          - market: futures
+            symbol: LTCUSDT
+          - market: futures
+            symbol: BCHUSDT
+          - market: spot
+            symbol: BTCUSDT
+          - market: spot
+            symbol: ETHUSDT
+          - market: spot
+            symbol: BNBUSDT
+          - market: spot
+            symbol: SOLUSDT
+          - market: spot
+            symbol: XRPUSDT
+          - market: spot
+            symbol: ADAUSDT
+          - market: spot
+            symbol: DOGEUSDT
+          - market: spot
+            symbol: AVAXUSDT
+          - market: spot
+            symbol: LINKUSDT
+          - market: spot
+            symbol: DOTUSDT
+          - market: spot
+            symbol: LTCUSDT
+          - market: spot
+            symbol: BCHUSDT
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -26,20 +80,92 @@ jobs:
           python-version: '3.12'
           cache: pip
 
+      - name: Restore pair-specific historical cache
+        uses: actions/cache@v4
+        with:
+          path: data/backtest_cache
+          key: v3-backtest-${{ matrix.market }}-${{ matrix.symbol }}-2y-v2
+
       - name: Install backtest dependencies
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
 
-      - name: Run two-year V3 historical backtest (12 coins)
+      - name: Run two-year V3 historical backtest for this pair
         run: |
-          python scripts/backtest.py --years 2 --symbols BTCUSDT ETHUSDT BNBUSDT SOLUSDT XRPUSDT ADAUSDT DOGEUSDT AVAXUSDT LINKUSDT DOTUSDT LTCUSDT BCHUSDT --output backtest_results --cache data/backtest_cache
+          python scripts/backtest.py --years 2 --market "${{ matrix.market }}" --symbols "${{ matrix.symbol }}" --output backtest_results --cache data/backtest_cache
 
-      - name: Upload historical results
+      - name: Upload pair result (including partial failure diagnostics)
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: V3-Historical-Backtest-12-Coins-2Y
+          name: v3-pair-${{ matrix.market }}-${{ matrix.symbol }}
           path: backtest_results/
-          if-no-files-found: warn
+          if-no-files-found: ignore
+          retention-days: 30
+
+  aggregate:
+    name: Aggregate 24 pair results
+    if: always()
+    needs: backtest
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download completed pair artifacts
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: v3-pair-*
+          path: pair_artifacts
+          merge-multiple: false
+
+      - name: Build consolidated report
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          import pandas as pd
+
+          root = Path("pair_artifacts")
+          summaries, trades, missing = [], [], []
+          for artifact in sorted(p for p in root.iterdir() if p.is_dir()) if root.exists() else []:
+              found = list(artifact.rglob("summary.json"))
+              pair_found = False
+              for path in found:
+                  data = json.loads(path.read_text(encoding="utf-8"))
+                  if "symbol" in data and "market" in data and path.parent.parent.name in ("spot", "futures"):
+                      summaries.append(data)
+                      pair_found = True
+              if not pair_found:
+                  missing.append(artifact.name)
+              for path in artifact.rglob("trades.csv"):
+                  if path.parent.parent.name not in ("spot", "futures"):
+                      continue
+                  frame = pd.read_csv(path)
+                  if not frame.empty:
+                      trades.append(frame)
+
+          expected = 24
+          report = {
+              "engine": "production_agents_v3_only",
+              "strategy_version": "v3",
+              "years_requested": 2,
+              "expected_pairs": expected,
+              "completed_pairs": len(summaries),
+              "failed_or_missing_artifacts": missing,
+              "results": summaries,
+              "overall_status": "complete" if len(summaries) == expected and not missing else "partial",
+          }
+          out = Path("consolidated_results")
+          out.mkdir(exist_ok=True)
+          (out / "summary.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+          pd.concat(trades, ignore_index=True).to_csv(out / "trades.csv", index=False) if trades else (out / "trades.csv").write_text("")
+          print(json.dumps({k: report[k] for k in ("expected_pairs", "completed_pairs", "overall_status", "failed_or_missing_artifacts")}, indent=2))
+          PY
+
+      - name: Upload consolidated historical report
+        uses: actions/upload-artifact@v4
+        with:
+          name: V3-Historical-Backtest-12-Coins-2Y
+          path: consolidated_results/
+          if-no-files-found: error
           retention-days: 30
