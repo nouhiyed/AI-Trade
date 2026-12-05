@@ -1,11 +1,8 @@
 name: V3 Historical Backtest - 12 Coins
 
-# Run manually or whenever this dedicated fix branch is updated.
+# Manual reruns only; the completed 24-pair run is aggregated separately.
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - fix/historical-backtest-timeout
 
 permissions:
   contents: read
