@@ -6,6 +6,7 @@ V3 stop/target levels, adverse taker fees/slippage, and V3 time exits.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import io
 import json
 import math
@@ -146,31 +147,54 @@ def _times_ms(frame):
 
 
 def _funding_history(client, symbol, start_dt, end_dt):
-    """Fetch every historical USD-M funding event for the tested interval."""
+    """Load complete monthly USD-M funding archives from Binance Vision.
+
+    This deliberately avoids the live Futures REST API: GitHub-hosted runners
+    can receive empty/blocked responses from the fapi API hosts even while the
+    official historical archive remains reachable.
+    """
+    events = []
+    for month_start in _month_starts(start_dt, end_dt):
+        month = month_start.strftime("%Y-%m")
+        filename = f"{symbol}-fundingRate-{month}.zip"
+        url = (
+            "https://data.binance.vision/data/futures/um/monthly/fundingRate/"
+            f"{symbol}/{filename}"
+        )
+        response = requests.get(
+            url, timeout=60, headers={"User-Agent": "AI-Trader-V3-Backtest/1.0"}
+        )
+        if response.status_code == 404:
+            continue
+        response.raise_for_status()
+        with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+            csv_names = [name for name in archive.namelist() if name.lower().endswith(".csv")]
+            if not csv_names:
+                raise RuntimeError(f"Funding archive has no CSV: {symbol} {month}")
+            frame = pd.read_csv(io.BytesIO(archive.read(csv_names[0])), header=None)
+        if frame.empty or frame.shape[1] < 2:
+            continue
+        timestamps = pd.to_numeric(frame.iloc[:, 0], errors="coerce")
+        rates = pd.to_numeric(frame.iloc[:, -1], errors="coerce")
+        valid = timestamps.notna() & rates.notna()
+        for timestamp, rate in zip(timestamps[valid], rates[valid]):
+            timestamp = int(timestamp)
+            if timestamp > 10**17:
+                timestamp //= 1_000_000
+            elif timestamp > 10**14:
+                timestamp //= 1_000
+            events.append((timestamp, float(rate)))
+        print(f"Downloaded futures {symbol} fundingRate {month}", flush=True)
+
     start_ms = int(start_dt.timestamp() * 1000)
     end_ms = int(end_dt.timestamp() * 1000)
-    cursor = start_ms
-    events = []
-    while cursor < end_ms:
-        page = client._request("futures", "/fapi/v1/fundingRate", {
-            "symbol": symbol, "startTime": cursor, "endTime": end_ms, "limit": 1000,
-        })
-        if not isinstance(page, list) or not page:
-            break
-        events.extend(page)
-        last = int(page[-1].get("fundingTime", 0))
-        next_cursor = last + 1
-        if next_cursor <= cursor:
-            break
-        cursor = next_cursor
-        if len(page) < 1000:
-            break
-    return sorted(
-        (int(item["fundingTime"]), float(item["fundingRate"]))
-        for item in events
-        if start_ms <= int(item.get("fundingTime", 0)) <= end_ms
-    )
-
+    result = sorted(set(
+        (timestamp, rate) for timestamp, rate in events
+        if start_ms <= timestamp <= end_ms
+    ))
+    if not result:
+        raise RuntimeError(f"No Binance Vision funding history: futures {symbol}")
+    return result
 
 def _fill_entry(raw, direction, slip):
     return raw * (1.0 + slip if direction == "LONG" else 1.0 - slip)
@@ -205,6 +229,11 @@ def _net_rr(entry, stop, target, market):
     return net_reward / net_risk if net_risk > 0 else 0.0
 
 
+def _position_exit_levels(position):
+    """Return the persisted SL/TP levels using the canonical position schema."""
+    return float(position["stop_loss"]), float(position["take_profit"])
+
+
 def _close_position(position, raw_price, reason, market, equity, exit_time):
     direction = position["direction"]
     fill = _fill_exit(raw_price, direction, SLIPPAGE_RATE[market])
@@ -229,7 +258,7 @@ def _close_position(position, raw_price, reason, market, equity, exit_time):
     return equity
 
 
-def _metrics(trades, equity, max_drawdown, market, symbol, start, end):
+def _metrics(trades, equity, max_drawdown, market, symbol, start, end, diagnostics=None):
     pnls = [float(item["net_pnl"]) for item in trades]
     wins = [value for value in pnls if value > 0]
     losses = [value for value in pnls if value < 0]
@@ -266,6 +295,7 @@ def _metrics(trades, equity, max_drawdown, market, symbol, start, end):
                 2 * (FEE_RATE[market] + SLIPPAGE_RATE[market]) * 100, 4
             ),
         },
+        "signal_diagnostics": dict(sorted((diagnostics or {}).items())),
         "limitations": [
             "Futures funding events are applied at published rates; the nearest 1m close approximates funding mark price.",
             "Market orders use fixed adverse taker slippage.",
@@ -299,6 +329,7 @@ def run_one(client, market, symbol, years, cache_dir):
     frame_times = {tf: _times_ms(frame) for tf, frame in prepared.items()}
     agent = FuturesAgent() if market == "futures" else SpotAgent()
     trades, position = [], None
+    diagnostics = Counter()
     equity = peak = STARTING_CAPITAL
     max_drawdown = 0.0
     first_time = None
@@ -323,8 +354,9 @@ def run_one(client, market, symbol, years, cache_dir):
 
         if position is not None:
             direction = position["direction"]
-            stop_hit, stop_price = _bar_hit(bar, direction, position["stop"], True)
-            target_hit, target_price = _bar_hit(bar, direction, position["target"], False)
+            stop_level, target_level = _position_exit_levels(position)
+            stop_hit, stop_price = _bar_hit(bar, direction, stop_level, True)
+            target_hit, target_price = _bar_hit(bar, direction, target_level, False)
             if stop_hit:
                 equity = _close_position(
                     position, stop_price, "STOP_LOSS", market, equity, bar_close.isoformat()
@@ -377,10 +409,14 @@ def run_one(client, market, symbol, years, cache_dir):
 
         signal = agent.analyze(agent_data)
         agent.signals.clear()
+        diagnostics["evaluated_candles"] += 1
         if signal.get("strategy_version") != "v3":
+            diagnostics["reject_non_v3_signal"] += 1
             continue
         plan = signal.get("trade_plan") or {}
         if plan.get("success") is not True or plan.get("strategy_version") != "v3":
+            reason = str(plan.get("reason") or signal.get("reason") or "unknown")
+            diagnostics["reject_strategy: " + reason] += 1
             continue
         raw_direction = str(signal.get("direction", "WAIT")).upper()
         if market == "futures":
@@ -396,9 +432,13 @@ def run_one(client, market, symbol, years, cache_dir):
         raw_entry = float(next_bar["open"])
         planned_entry = float(plan["entry"])
         atr = float(plan.get("atr") or 0)
-        if atr <= 0 or abs(raw_entry - planned_entry) > max(
+        if atr <= 0:
+            diagnostics["reject_invalid_atr"] += 1
+            continue
+        if abs(raw_entry - planned_entry) > max(
             0.10 * atr, planned_entry * 0.0002
         ):
+            diagnostics["reject_entry_gap"] += 1
             continue
 
         entry_fill = _fill_entry(raw_entry, direction, SLIPPAGE_RATE[market])
@@ -408,22 +448,27 @@ def run_one(client, market, symbol, years, cache_dir):
         ) or (
             direction == "SHORT" and not target < entry_fill < stop
         ):
+            diagnostics["reject_stop_target_geometry"] += 1
             continue
         if _net_rr(entry_fill, stop, target, market) < MIN_NET_RR:
+            diagnostics["reject_net_reward_risk"] += 1
             continue
 
         risk_per_unit = abs(entry_fill - stop)
         if risk_per_unit <= 0:
+            diagnostics["reject_zero_risk"] += 1
             continue
         quantity = min(
             equity * RISK_FRACTION / risk_per_unit,
             equity * MAX_NOTIONAL_MULTIPLE / entry_fill,
         )
         if not math.isfinite(quantity) or quantity <= 0:
+            diagnostics["reject_invalid_quantity"] += 1
             continue
         entry_fee = entry_fill * quantity * FEE_RATE[market]
         equity -= entry_fee
         max_hold = int(plan.get("max_hold_minutes") or (12 if market == "futures" else 15))
+        diagnostics["accepted_entries"] += 1
         position = {
             "symbol": symbol,
             "market": market,
@@ -462,7 +507,9 @@ def run_one(client, market, symbol, years, cache_dir):
 
     start_label = first_time or pd.Timestamp(base["close_time"].iloc[0]).isoformat()
     end_label = pd.Timestamp(base["close_time"].iloc[-1]).isoformat()
-    return _metrics(trades, equity, max_drawdown, market, symbol, start_label, end_label), trades
+    diagnostics["closed_trades"] = len(trades)
+    return _metrics(trades, equity, max_drawdown, market, symbol, start_label, end_label,
+                    diagnostics=diagnostics), trades
 
 
 def main():
@@ -470,6 +517,8 @@ def main():
     parser.add_argument("--years", type=int, choices=(1, 2, 3), default=2)
     parser.add_argument("--symbols", nargs="+", default=None,
                         help="Optional explicit symbol list; default scans every eligible pair")
+    parser.add_argument("--market", choices=("spot", "futures", "both"), default="both",
+                        help="Run one market per job to keep historical runs within runner limits")
     parser.add_argument("--output", default="backtest_results")
     parser.add_argument("--cache", default="data/backtest_cache")
     args = parser.parse_args()
@@ -478,12 +527,13 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     client = BinanceMarketData()
     all_summaries, all_trades, failures = [], [], []
+    markets = ("futures", "spot") if args.market == "both" else (args.market,)
     universes = {
         market: (args.symbols if args.symbols else client.fetch_symbols(market))
-        for market in ("futures", "spot")
+        for market in markets
     }
 
-    for market in ("futures", "spot"):
+    for market in markets:
         symbols = universes[market]
         print(f"\n========== {market.upper()}: {len(symbols)} eligible pairs ==========", flush=True)
         for number, symbol in enumerate(symbols, 1):
@@ -528,6 +578,8 @@ def main():
     )
     pd.DataFrame(all_trades).to_csv(output / "trades.csv", index=False)
     print(f"ALL V3 BACKTESTS FINISHED: {output / 'summary.json'}", flush=True)
+    if failures:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
