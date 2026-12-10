@@ -124,12 +124,12 @@ jobs:
       - name: Build consolidated report
         run: |
           python - <<'PY'
+          import csv
           import json
           from pathlib import Path
-          import pandas as pd
 
           root = Path("pair_artifacts")
-          summaries, trades, missing = [], [], []
+          summaries, trade_rows, trade_fields, missing = [], [], [], []
           for artifact in sorted(p for p in root.iterdir() if p.is_dir()) if root.exists() else []:
               found = list(artifact.rglob("summary.json"))
               pair_found = False
@@ -143,9 +143,13 @@ jobs:
               for path in artifact.rglob("trades.csv"):
                   if path.parent.parent.name not in ("spot", "futures"):
                       continue
-                  frame = pd.read_csv(path)
-                  if not frame.empty:
-                      trades.append(frame)
+                  with path.open(newline='', encoding='utf-8') as handle:
+                      reader = csv.DictReader(handle)
+                      if reader.fieldnames:
+                          for field in reader.fieldnames:
+                              if field not in trade_fields:
+                                  trade_fields.append(field)
+                          trade_rows.extend(reader)
 
           expected = 24
           report = {
@@ -161,7 +165,11 @@ jobs:
           out = Path("consolidated_results")
           out.mkdir(exist_ok=True)
           (out / "summary.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
-          pd.concat(trades, ignore_index=True).to_csv(out / "trades.csv", index=False) if trades else (out / "trades.csv").write_text("")
+          with (out / "trades.csv").open("w", newline="", encoding="utf-8") as handle:
+              if trade_fields:
+                  writer = csv.DictWriter(handle, fieldnames=trade_fields, extrasaction="ignore")
+                  writer.writeheader()
+                  writer.writerows(trade_rows)
           print(json.dumps({k: report[k] for k in ("expected_pairs", "completed_pairs", "overall_status", "failed_or_missing_artifacts")}, indent=2))
           PY
 
